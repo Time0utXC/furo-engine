@@ -331,10 +331,14 @@ PYTHON
 }
 
 # Checks that gn took it: a mistake costs minutes here, hours after the link.
+# gn escapes the colon in the build files (/opt$:lldlto=2).
 check_optimized_libcef() {
-  local ninja="$OUT/obj/cef/libcef.ninja"
-  grep -q 'opt:lldlto=2' "$ninja" || fail "libcef is not linked with /opt:lldlto=2."
-  ! grep -q 'opt:lldlto=0' "$ninja" || fail "libcef is still linked with /opt:lldlto=0."
+  local ninja="$OUT/obj/cef/libcef.ninja" levels
+  levels="$(grep -oE 'opt\$?:lldlto=[0-9]+' "$ninja" | grep -oE '[0-9]+$' | sort -u | tr '\n' ' ' || true)"
+  if [[ "$levels" != "2 " ]]; then
+    grep -m1 ' ldflags = ' "$ninja" | cut -c1-2000 || true
+    fail "libcef is linked with the ThinLTO levels '$levels', not 2."
+  fi
   echo "libcef is linked with /opt:lldlto=2."
 }
 

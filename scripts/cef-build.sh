@@ -309,24 +309,54 @@ restore_objects() {
 # ThinLTO generates in the link is then not optimized, and most of the gain of
 # ThinLTO and PGO is lost. Chrome asks for thinlto_optimize_max in its own
 # target, and so does Electron; CEF's BUILD.gn does not.
+#
+# LIBCEF_LDFLAGS adds linker flags to it, comma-separated: only the link runs
+# again. FURO_CPU=avx2 lets the compiler use the instructions of the processors
+# since 2013 (x86-64-v3) everywhere, which builds everything again; the library
+# then does not start on older ones.
 optimize_libcef() {
-  "$PY" - "$SRC/cef/BUILD.gn" << 'PYTHON'
+  "$PY" - "$SRC" "${LIBCEF_LDFLAGS:-}" "${FURO_CPU:-}" << 'PYTHON'
 import sys
 
-path = sys.argv[1]
-with open(path, encoding="utf-8", newline="") as f:
-    text = f.read()
-if "thinlto_optimize_max" in text:
-    sys.exit("CEF's BUILD.gn asks for thinlto_optimize_max itself now: drop optimize_libcef.")
+src, ldflags, cpu = sys.argv[1:]
+
+
+def edit(path, old, new, already):
+    path = src + "/" + path
+    with open(path, encoding="utf-8", newline="") as f:
+        text = f.read()
+    if already in text:
+        sys.exit(f"{path} has {already} itself now: drop it from optimize_libcef.")
+    if text.count(old) != 1:
+        sys.exit(f"{path} has {text.count(old)} times: {old}")
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(text.replace(old, new))
+
+
+def gn_list(flags):
+    return "[ " + ", ".join(f'"{flag}"' for flag in flags) + " ]"
+
+
 target = '  shared_library("libcef") {'
-if text.count(target) != 1:
-    sys.exit("No single libcef target in CEF's BUILD.gn.")
-configs = """
+lines = """
     configs -= [ "//build/config/compiler:thinlto_optimize_default" ]
     configs += [ "//build/config/compiler:thinlto_optimize_max" ]
 """
-with open(path, "w", encoding="utf-8", newline="") as f:
-    f.write(text.replace(target, target + configs))
+if ldflags:
+    lines += f"    ldflags = {gn_list(ldflags.split(','))}\n"
+edit("cef/BUILD.gn", target, target + lines, "thinlto_optimize_max")
+
+if cpu == "avx2":
+    # -mno-gather: gathers are slow since the microcode against Downfall.
+    # -ffp-contract=off: the results of floating point stay those of Chrome.
+    flags = ["-mavx2", "-mfma", "-mf16c", "-mbmi", "-mbmi2", "-mlzcnt", "-mpopcnt", "-mno-gather"]
+    flags += ["/clang:-mtune=rocketlake", "/clang:-ffp-contract=off"]
+    # Not asmflags: MASM does not know these flags.
+    old = "  cflags = cpu_abi_cflags\n  ldflags = cpu_abi_ldflags\n  defines = cpu_abi_defines\n  asmflags = cflags\n"
+    new = old + f'  if (is_win && current_cpu == "x64") {{\n    cflags += {gn_list(flags)}\n  }}\n'
+    edit("build/config/compiler/BUILD.gn", old, new, "-mno-gather")
+elif cpu:
+    sys.exit(f"Unknown FURO_CPU: {cpu}")
 PYTHON
 }
 
@@ -340,6 +370,14 @@ check_optimized_libcef() {
     fail "libcef is linked with the ThinLTO levels '$levels', not 2."
   fi
   echo "libcef is linked with /opt:lldlto=2."
+  if [[ -n "${LIBCEF_LDFLAGS:-}" ]]; then
+    grep -qF -- "$(sed -e 's/,.*//' -e 's/:/$:/g' <<< "$LIBCEF_LDFLAGS")" "$ninja" || fail "libcef is linked without LIBCEF_LDFLAGS."
+    echo "Extra flags of the link: $LIBCEF_LDFLAGS"
+  fi
+  if [[ "${FURO_CPU:-}" == avx2 ]]; then
+    grep -rqF --include='*.ninja' -- '-mno-gather' "$OUT/obj/base" || fail "The build files do not use AVX2."
+    echo "Compiled for processors with AVX2."
+  fi
 }
 
 # How many steps ninja has to run, in the log and in the job's summary: the

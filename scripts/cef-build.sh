@@ -237,12 +237,14 @@ fetch() {
   local objects=false
   if restore_objects; then objects=true; fi
 
+  optimize_libcef
   # What automate-git.py does before it builds: translate CEF's API files,
   # apply CEF's patches to Chromium, write args.gn and run gn gen. Only the
   # one Release configuration.
   (cd "$SRC/cef" && env GN_DEFINES="$(gn_defines)" GN_OUT_CONFIGS="$OUT_CONFIG" \
     "$ARCH_ENV=1" "$PY" tools/gclient_hook.py)
   cat "$OUT/args.gn"
+  check_optimized_libcef
   grep -q 'proprietary_codecs *= *true' "$OUT/args.gn" || fail "args.gn lacks proprietary_codecs = true."
   grep -q 'ffmpeg_branding *= *"Chrome"' "$OUT/args.gn" || fail "args.gn lacks ffmpeg_branding = \"Chrome\"."
   check_configured_codecs
@@ -300,6 +302,40 @@ restore_objects() {
     return 1
   fi
   echo "Unpacked the objects of the previous build. Disk: $(disk)"
+}
+
+# Links libcef.dll the way Chrome links chrome.dll. By default Chromium's targets
+# take thinlto_optimize_default, which links with /opt:lldlto=0: the code that
+# ThinLTO generates in the link is then not optimized, and most of the gain of
+# ThinLTO and PGO is lost. Chrome asks for thinlto_optimize_max in its own
+# target, and so does Electron; CEF's BUILD.gn does not.
+optimize_libcef() {
+  "$PY" - "$SRC/cef/BUILD.gn" << 'PYTHON'
+import sys
+
+path = sys.argv[1]
+with open(path, encoding="utf-8", newline="") as f:
+    text = f.read()
+if "thinlto_optimize_max" in text:
+    sys.exit("CEF's BUILD.gn asks for thinlto_optimize_max itself now: drop optimize_libcef.")
+target = '  shared_library("libcef") {'
+if text.count(target) != 1:
+    sys.exit("No single libcef target in CEF's BUILD.gn.")
+configs = """
+    configs -= [ "//build/config/compiler:thinlto_optimize_default" ]
+    configs += [ "//build/config/compiler:thinlto_optimize_max" ]
+"""
+with open(path, "w", encoding="utf-8", newline="") as f:
+    f.write(text.replace(target, target + configs))
+PYTHON
+}
+
+# Checks that gn took it: a mistake costs minutes here, hours after the link.
+check_optimized_libcef() {
+  local ninja="$OUT/obj/cef/libcef.ninja"
+  grep -q 'opt:lldlto=2' "$ninja" || fail "libcef is not linked with /opt:lldlto=2."
+  ! grep -q 'opt:lldlto=0' "$ninja" || fail "libcef is still linked with /opt:lldlto=0."
+  echo "libcef is linked with /opt:lldlto=2."
 }
 
 # How many steps ninja has to run, in the log and in the job's summary: the

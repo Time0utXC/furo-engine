@@ -40,6 +40,10 @@ on:
         description: Build everything, without the objects of the previous build
         type: boolean
         default: false
+      publish:
+        description: Put the archive into the draft release; otherwise it stays an artifact of the run
+        type: boolean
+        default: false
 
 # The build jobs run Chromium's toolchains and hooks for hours: they only read
 # the repository, and delete this run's artifacts. Only the first job writes
@@ -109,7 +113,7 @@ jobs:
   publish:
     name: Publish
     needs: build
-    if: always()
+    if: always() && inputs.publish
     permissions:
       contents: write # the release
       actions: write # reading the run's artifacts, deleting its build trees
